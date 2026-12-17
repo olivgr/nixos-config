@@ -1,0 +1,210 @@
+--- a/spa/plugins/alsa/alsa-pcm.c
++++ b/spa/plugins/alsa/alsa-pcm.c
+@@ -1248,6 +1248,7 @@
+ 	}
+ 
+ 	state->opened = true;
++	state->alsa_disconnected = false;
+ 	state->sample_count = 0;
+ 	state->sample_time = 0;
+ 
+@@ -2779,6 +2780,18 @@
+ 	return 0;
+ }
+ 
++static inline int emit_node_error(struct spa_loop *loop,
++	bool async, uint32_t seq, const void *data, size_t size, void *user_data)
++{
++	struct state *state = user_data;
++	struct spa_event event = SPA_EVENT_INIT(SPA_TYPE_EVENT_Node, SPA_NODE_EVENT_Error);
++
++	spa_log_info(state->log, "%s: emit SPA_NODE_EVENT_Error", state->name);
++
++	spa_node_emit_event(&state->hooks, &event);
++	return 0;
++}
++
+ static inline int do_start(struct state *state)
+ {
+ 	int res;
+@@ -2787,6 +2800,7 @@
+ 		if (!state->linked && (res = snd_pcm_start(state->hndl)) < 0) {
+ 			spa_log_error(state->log, "%s: snd_pcm_start: %s",
+ 					state->name, snd_strerror(res));
++			spa_loop_invoke(state->main_loop, emit_node_error, 0, NULL, 0, false, state);
+ 			return res;
+ 		}
+ 		state->alsa_started = true;
+@@ -2797,14 +2811,32 @@
+ static inline int check_position_config(struct state *state, bool starting);
+ static void update_sources(struct state *state, bool active);
+ 
++static int alsa_disconnected(struct state *state)
++{
++	if (!state->alsa_disconnected) {
++		spa_log_warn(state->log, "%s: device disconnected", state->name);
++		state->alsa_disconnected = true;
++		state->alsa_started = false;
++		update_sources(state, false);
++		set_timeout(state, 0);
++		spa_loop_invoke(state->main_loop, emit_node_error, 0, NULL, 0, false, state);
++	}
++	return -ENODEV;
++}
++
+ static int alsa_recover(struct state *state)
+ {
+ 	int res, st, retry = 0;
+ 	snd_pcm_status_t *status;
+ 	struct state *driver, *follower;
+ 
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return -ENODEV;
++
+ 	snd_pcm_status_alloca(&status);
+ 	if (SPA_UNLIKELY((res = snd_pcm_status(state->hndl, status)) < 0)) {
++		if (res == -ENODEV)
++			return alsa_disconnected(state);
+ 		spa_log_error(state->log, "%s: snd_pcm_status error: %s",
+ 				state->name, snd_strerror(res));
+ 		goto recover;
+@@ -2812,6 +2844,8 @@
+ 
+ 	st = snd_pcm_status_get_state(status);
+ 	switch (st) {
++	case SND_PCM_STATE_DISCONNECTED:
++		return alsa_disconnected(state);
+ 	case SND_PCM_STATE_XRUN:
+ 	{
+ 		struct timeval now, trigger, diff;
+@@ -2865,12 +2899,40 @@
+ 			check_position_config(follower, false);
+ 		}
+ 	}
+-	do_prepare(driver);
++	if (do_prepare(driver) < 0) {
++		/* Driver is the clock source; starting it unprepared
++		 * breaks the entire pipeline. do_drop errors are
++		 * ignored (prepare can reset the hardware). Follower
++		 * errors are non-fatal by design.
++		 *
++		 * The PCM is now dropped and unprepared, so do not
++		 * re-arm the poll sources (that would busy-loop on
++		 * POLLERR), reset the state flags so a later restart
++		 * does not skip do_prepare()/do_start(), and signal
++		 * the graph to suspend and restart the node. */
++		update_sources(state, false);
++		driver->alsa_started = false;
++		driver->prepared = false;
++		spa_loop_invoke(driver->main_loop, emit_node_error, 0, NULL, 0, false, driver);
++		return -EIO;
++	}
+ 	spa_list_for_each(follower, &driver->rt.followers, rt.driver_link) {
+ 		if (follower != driver && follower->linked)
+ 			do_prepare(follower);
+ 	}
+-	do_start(driver);
++	if (do_start(driver) < 0) {
++		/* The driver is the clock source; if it failed to start the
++		 * entire pipeline is not running. do_start() already emitted
++		 * the node error event. The PCM is prepared but not running,
++		 * so do not re-arm the poll sources (a non-running device may
++		 * report POLLERR and busy-loop), reset the state flags so a
++		 * later restart does not skip do_prepare()/do_start(), and
++		 * fail the recovery instead of pretending it succeeded. */
++		update_sources(state, false);
++		driver->alsa_started = false;
++		driver->prepared = false;
++		return -EIO;
++	}
+ 	spa_list_for_each(follower, &driver->rt.followers, rt.driver_link) {
+ 		if (follower != driver && follower->linked)
+ 			do_start(follower);
+@@ -3187,11 +3249,15 @@
+ 	snd_pcm_uframes_t avail, delay, target;
+ 	bool following = state->following;
+ 
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return -ENODEV;
++
+ 	if (SPA_UNLIKELY((res = check_position_config(state, false)) < 0))
+ 		return res;
+ 
+ 	if (SPA_UNLIKELY((res = get_status(state, current_time, &avail, &delay, &target)) < 0)) {
+-		spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
++		if (res != -ENODEV)
++			spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
+ 		state->next_time += (uint64_t)(state->threshold * 1e9 / state->rate);
+ 		return res;
+ 	}
+@@ -3356,6 +3422,9 @@
+ 
+ int spa_alsa_write(struct state *state)
+ {
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return 0;
++
+ 	if (state->following && state->rt.driver == NULL) {
+ 		uint64_t current_time = state->position->clock.nsec;
+ 		alsa_write_sync(state, current_time);
+@@ -3451,6 +3520,9 @@
+ 	snd_pcm_uframes_t avail, delay, target, max_read;
+ 	bool following = state->following;
+ 
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return -ENODEV;
++
+ 	if (SPA_UNLIKELY(!state->alsa_started))
+ 		return 0;
+ 
+@@ -3458,7 +3530,8 @@
+ 		return res;
+ 
+ 	if (SPA_UNLIKELY((res = get_status(state, current_time, &avail, &delay, &target)) < 0)) {
+-		spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
++		if (res != -ENODEV)
++			spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
+ 		state->next_time += (uint64_t)(state->threshold * 1e9 / state->rate);
+ 		return res;
+ 	}
+@@ -3574,6 +3647,9 @@
+ 
+ int spa_alsa_read(struct state *state)
+ {
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return 0;
++
+ 	if (state->following && state->rt.driver == NULL) {
+ 		uint64_t current_time = state->position->clock.nsec;
+ 		alsa_read_sync(state, current_time);
+@@ -3686,6 +3762,9 @@
+ 	/* we can get -EAGAIN when we need to wait some more */
+ 	if (SPA_UNLIKELY(res == -EAGAIN))
+ 		return res;
++	/* the mmap areas of a disconnected device must not be accessed */
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return -ENODEV;
+ 
+ 	spa_list_for_each(follower, &state->rt.followers, rt.driver_link) {
+ 		if (follower == state)
+@@ -3779,6 +3858,10 @@
+ 
+ 	alsa_do_wakeup_work(state, current_time);
+ 
++	/* the timer was stopped when the device was disconnected */
++	if (SPA_UNLIKELY(state->alsa_disconnected))
++		return;
++
+ 	if (state->next_time > current_time + SPA_NSEC_PER_SEC ||
+ 	    current_time > state->next_time + SPA_NSEC_PER_SEC) {
+ 		if ((suppressed = spa_ratelimit_test(&state->rate_limit, current_time)) >= 0) {
+--- a/spa/plugins/alsa/alsa-pcm.h
++++ b/spa/plugins/alsa/alsa-pcm.h
+@@ -216,6 +216,7 @@
+ 	uint32_t driver_duration;
+ 
+ 	unsigned int alsa_started:1;
++	unsigned int alsa_disconnected:1;
+ 	unsigned int alsa_sync:1;
+ 	unsigned int alsa_sync_warning:1;
+ 	unsigned int following:1;

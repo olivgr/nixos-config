@@ -1,10 +1,33 @@
- { config, pkgs, nixpkgs-unstable, ... }:
+ { lib, config, pkgs, reaper, nixpkgs-unstable, ... }:
 
  let 
     unstable = import nixpkgs-unstable {
         system = pkgs.stdenv.hostPlatform.system;
         config.allowUnfree = true;
     };
+
+    # Start REAPER only after WirePlumber has registered the ULN-8 node/ports.
+    # pipewire-jack resolves system:playback_* exactly once, at audio init, so
+    # if REAPER starts first it stays silently unlinked until it is restarted.
+    reaperWait = pkgs.writeShellScriptBin "reaper-wait" ''
+      set -u
+
+      # Make sure the session audio services are up (no-op if already running).
+      systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+
+      # Wait up to ~30s for the ULN-8 sink and source ports to exist.
+      for _ in $(seq 1 150); do
+        if pw-link -i 2>/dev/null | grep -qE '^alsa_output\.usb-Metric_Halo_ULN-8_.*:playback_AUX0$' &&
+           pw-link -o 2>/dev/null | grep -qE '^alsa_input\.usb-Metric_Halo_ULN-8_.*:capture_AUX0$'; then
+          exec pw-jack reaper "$@"
+        fi
+        sleep 0.2
+      done
+
+      # Timed out: still start REAPER rather than blocking the user.
+      echo "reaper-wait: timed out waiting for the ULN-8 playback ports; starting REAPER anyway" >&2
+      exec pw-jack reaper "$@"
+    '';
     in
 
 {
@@ -16,10 +39,41 @@
     home.file.".config/openbox/autostart".source = ./.config/openbox/autostart;
 
     dconf.enable = true;
+    dconf.settings = {
+        "org/gnome/nautilus/window-state" = {
+          initial-size = lib.hm.gvariant.mkTuple [
+            (lib.hm.gvariant.mkInt32 700)
+            (lib.hm.gvariant.mkInt32 500)
+          ];
+        };
+      };
 
     programs.neovide.enable = true;
-
     programs.lazygit.enable = true;
+    programs.reaper = {
+        enable = true;
+        configPath = "${config.home.homeDirectory}/.config/REAPER";
+
+        extensions = {
+            reapack.enable = true;
+            sws = {
+                enable = true;
+                colors = [
+                    "#F5E0E6"
+                        "#F2CDCD"
+                        "#F5C2E7"
+                        "#CBA6F7"
+                ];
+            };
+        };
+
+        preferences = {
+            general.startupSettings.showSplashScreenOnStartup = false;
+            #project.trackSendDefaults.trackVolumeFaderGain = -10.0;
+            plugIns.reascript.python.enable = true;
+        };
+    }; 
+
 
     # for automatically activating nix-shell on directory enter
     programs.direnv= {
@@ -43,14 +97,14 @@
         enable = true;
 
         extraPortals = with pkgs; [
-            xdg-desktop-portal-hyprland
+            #xdg-desktop-portal-hyprland
             xdg-desktop-portal-gtk
         ];
 
         config.common.default = "gtk";
-        config.hyprland = {
-            default = "hyprland;gtk";
-        };
+        #config.hyprland = {
+            #default = "hyprland;gtk";
+        #};
     };
 
     programs.bash = {
@@ -68,6 +122,7 @@
             upgrade = "~/nixos/scripts/upgrade.sh";
         };
         initExtra = ''
+            export WWW_HOME="https://lite.duckduckgo.com/lite"
             #export PS1='\[\e[34m\]\h \[\e[38;5;76m\]\u@\h\[\e[0m\] in \[\e[38;5;32m\]\w\[\e[0m\] \\$ '
             #---------------------------------------------------------------------------
             # Prompt
@@ -128,6 +183,7 @@
         '';
 
         bashrcExtra = ''
+            PROMPT_COMMAND='printf "\033]0;%s\007" "$PWD"'
             if [[ -n "$SSH_CONNECTION" ]]; then 
                 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
                     export WAYLAND_DISPLAY="wayland-1"
@@ -142,7 +198,7 @@
         settings = {
             main = {
                 font = "monospace:size=12";
-                include = "~/.config/foot/themes/catppuccin-macchiato.ini";
+                include = "~/.config/foot/themes/chiba-dark";
             };
         };
     };
@@ -150,7 +206,20 @@
     programs.alacritty = {
         enable = true;
         settings = {
-            font.size = 13.0;
+            font = {
+                normal = {
+                    family = "IosevkaTerm Nerd Font";
+                    style = "Regular";
+                };
+                size = 13.0;
+            };
+            window = {
+                dynamic_title = true;
+                dimensions = {
+                    columns = 84;
+                    lines = 24;
+                };
+            };
             #window.decorations = "none";
             #window.opacity = 0.8;
 
@@ -162,20 +231,18 @@
         };
     };
 
-    programs.ghostty.enable = true;
-
     programs.fd.enable = true;
     programs.fzf = {
         enable = true;
         #enableNushellIntegration = false;
         defaultCommand = "fd --type f";
-        fileWidgetCommand = "fd --type f";
-        changeDirWidgetCommand = "fd --type d";
+        fileWidget.command = "fd --type f";
+        changeDirWidget.command = "fd --type d";
     };
 
     programs.onlyoffice.enable = true;
     programs.quickshell.enable = true;
-    programs.eww.enable = true;
+    #programs.eww.enable = true;
     programs.swayimg.enable = true;
     programs.firefox = {
         enable = true;
@@ -202,13 +269,6 @@
 #        ];
 #    };
 #
-#    systemd.user.services.swayidle = {
-#        Unit = {
-#            After = lib.mkForce [ ];
-#            PartOf = lib.mkForce [ ];
-#        };
-#        Install.WantedBy = lib.mkForce [ "default.target" ];
-#    };
 
     # Notifications
     services.mako = {
@@ -231,7 +291,7 @@
         '';
 
         gtk3.extraConfig = {
-            gtk-application-prefer-dark-theme = 0;
+            gtk-application-prefer-dark-theme = 1;
         };
 
         gtk4.extraCss = ''
@@ -243,7 +303,7 @@
         '';
 
         gtk4.extraConfig = {
-            gtk-application-prefer-dark-theme = 0;
+            gtk-application-prefer-dark-theme = 1;
         };
 
         iconTheme = {
@@ -262,8 +322,8 @@
     };
 
     home.packages = with pkgs; [
+        anki
         apostrophe                  # gtk+ based markdown editor
-        neovim
         fastfetch                   # System information display
         dconf                       # GNOME settings database
         glib                        # Core GNOME libraries and utilities
@@ -272,10 +332,15 @@
         gnome-themes-extra          # Additional GTK themes
         btop                        # Interactive system resource monitor
         eza                         # Modern ls replacement
+        #kitty
         #wget                        # Download files from URLs
         nvd                         # Show Nix package version diffs
+        unstable.neovim
+        millisecond
         #xev                         # Inspect X11 keyboard and mouse events
         pipewire.jack               # JACK audio compatibility for PipeWire
+        reaperWait                  # launch REAPER after ULN-8 ports exist
+        redshift
         ripgrep                     # Fast recursive text search
         #geany                       # Lightweight graphical text editor
         #clang                      # C/C++ compiler toolchain
@@ -284,28 +349,35 @@
         colloid-icon-theme          # Colloid desktop icon theme
         colloid-gtk-theme           # Colloid GTK theme
         apple-cursor                # macOS-style mouse cursor theme
-        emacs
+        #emacs
         pavucontrol                 # GUI audio mixer and device selector
         wlsunset                    # Adjust screen color temperature by time
-        grim                        # Take Wayland screenshots
-        slurp                       # Select screen regions on Wayland
-        satty                       # Annotate screenshots
+        #grim                        # Take Wayland screenshots
+        #slurp                       # Select screen regions on Wayland
+        #satty                       # Annotate screenshots
         swaybg                      # Set desktop wallpaper
         swayidle
         #hyprpicker                  # Pick colors from the screen
-        reaper                      # Digital audio workstation
+        unstable.ghostty
+        #unstable.reaper                      # Digital audio workstation
         mousepad                    # Lightweight graphical text editor
         #xrdb                        # Manage X11 resource settings
         gedit                       # Graphical text editor
+        gcc
+        gnupg
         vlc                         # Multimedia player
         libnotify                   # Desktop notification library and tools
-        neovim-remote               # Control Neovim from other processes
-        nautilus                    # GNOME file manager
-        #thunar                      # File manager
+        #neovim-remote               # Control Neovim from other processes
+        nestopia-ue
+        polybar
+        nautilus
+        thunar                      # File manager
+        unzip
         fuzzel                      # Wayland application launcher
         rofi                        # Application launcher and menu
-        wl-clipboard                # Wayland clipboard utilities
+        #wl-clipboard                # Wayland clipboard utilities
         #jq                          # Command-line JSON processor
+        scope-tui
         sioyek                      # PDF reader for technical documents
         #drawy                       # Drawing and annotation tool
         #pinta                       # Simple raster image editor
@@ -318,17 +390,45 @@
         #dua                         # Interactive disk usage analyzer
         #cliamp                      # Command-line audio player
         imv                         # Lightweight image viewer
+        unstable.ollama
         pulseaudio                  # Provides pactl audio control utility
+        qpwgraph
+        pwvucontrol
+        alsa-utils
         #pipewire-control-center     # GUI for PipeWire audio settings
         #woeusb-ng                   # Create Windows installation USB drives
         #mullvad-browser            # Privacy-focused web browser
+        wmctrl
+        w3m
         wayvnc                      # VNC server for wlroots Wayland compositors
         wineWow64Packages.stable
         wine64Packages.fonts         
         xclip
+        xidlehook
         xrandr
+        xdotool
+        xmessage
+        xwininfo
+
+        # KDE Utilities
+        kdePackages.discover # Optional: Software center for Flatpaks/firmware updates
+        kdePackages.kcalc # Calculator
+        kdePackages.kcharselect # Character map
+        kdePackages.kclock # Clock app
+        kdePackages.kcolorchooser # Color picker
+        kdePackages.kolourpaint # Simple paint program
+        kdePackages.ksystemlog # System log viewer
+        kdePackages.sddm-kcm # SDDM configuration module
+        kdiff3 # File/directory comparison tool
+
+# Hardware/System Utilities (Optional)
+        kdePackages.isoimagewriter # Write hybrid ISOs to USB
+        kdePackages.partitionmanager # Disk and partition management
+        hardinfo2 # System benchmarks and hardware info
+        wayland-utils # Wayland diagnostic tools
+        wl-clipboard # Wayland copy/paste support
         #wdisplays                   # Configuring displays for Wayland compositors
-#        opencode
+        opencode
         (pkgs.writeShellApplication
          {
              name = "ns";

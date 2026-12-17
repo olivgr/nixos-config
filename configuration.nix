@@ -1,9 +1,5 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, canoe, pkgs, ... }:
 
-# keep all audio ouputs awake or only ULN-8
-let 
-    keepAllOutputsAwake = false;
-in
 {
     imports =
         [ 
@@ -19,15 +15,58 @@ in
         "i2c-dev"
     ];
     boot.kernelPackages = pkgs.linuxPackages_latest;
-    #boot.kernelParams = [
-    #"quiet"
-    #"loglevel=3"
-    #];
+    boot.kernelParams = [
+        "quiet"
+        "loglevel=3"
+        "usbcore.autosuspend=-1"
+        "threadirqs"
+        "preempt=full"
+    ];
+    powerManagement.cpuFreqGovernor = "performance";
 
-    #musnix.enable = true;
-    #musnix.kernel.realtime = true;
-    #musnix.rtcqs.enable = true;
+    boot.kernel.sysctl = {
+        "vm.swappiness" = 10;
+    };
+    security.pam.loginLimits = [
+        {
+            domain = "@audio";
+            item = "rtprio";
+            type = "-";
+            value = "95";
+        }
+        {
+            domain = "@audio";
+            item = "memlock";
+            type = "-";
+            value = "unlimited";
+        }
+        {
+            domain = "@audio";
+            item = "nice";
+            type = "-";
+            value = "-20";
+        }
+        {
+            domain = "@audio";
+            item = "nofile";
+            type = "soft";
+            value = "99999";
+        }
+        {
+            domain = "@audio";
+            item = "nofile";
+            type = "hard";
+            value = "99999";
+        }
+    ]; 
 
+    services.udev = {
+        extraRules = ''
+            KERNEL=="rtc0", GROUP="audio"
+            KERNEL=="hpet", GROUP="audio"
+            DEVPATH=="/devices/virtual/misc/cpu_dma_latency", OWNER="root", GROUP="audio", MODE="0660"
+        '';
+    };
     services.xserver.xkb = {
         layout = "jp";
         options = "ctrl:nocaps";
@@ -39,8 +78,6 @@ in
         DefaultTimeoutStopSec = "15s";
     }; 
 
-
-
     services.blueman.enable = true;
 
     services.sunshine = {
@@ -51,7 +88,7 @@ in
     };
 
     services.openssh = {
-        enable = true;
+        enable = false;
 
         settings = {
             PasswordAuthentication = false;
@@ -65,81 +102,145 @@ in
 
     services.pulseaudio.enable = false;
     security.polkit.enable = true;
-    security.rtkit.enable = true;			# needed for realtime audio with pipewire
+    security.rtkit.enable = true;
 
     services.pipewire = {
         enable = true;
+
+        # Fix PipeWire 1.6.x leaving ALSA nodes permanently silent when
+        # recovery fails (upstream commits 547e364b24 and cd7280f4ec), and
+        # stop busy-looping on a disconnected PCM (4dfae311fd0a). None are in
+        # a released PipeWire yet, so keep the patch until nixpkgs ships them.
+        # Symptom without this: ULN-8 (USB ALSA) mutes after a few minutes and
+        # never recovers until pipewire/wireplumber is restarted.
+        package = pkgs.pipewire.overrideAttrs (old: {
+            patches = (old.patches or []) ++ [
+                ./pipewire-1.6.11-alsa-recover.patch
+            ];
+        });
+
         alsa.enable = true;
         alsa.support32Bit = true;
-        jack.enable = true;
+        # jack.enable = true; # deprecated: use pw-jack wrapper or pipewire.jack package instead
         pulse.enable = true;
 
-        wireplumber.extraConfig =
-        {
+        wireplumber.extraConfig = {
             "10-default-volume" = {
                 "wireplumber.settings"."device.routes.default-sink-volume" = 0.99;
             };
 
-# Prevent the ULN-8 output from suspending
+            # ULN-8: input and output
             "51-uln8-no-suspend" = {
                 "monitor.alsa.rules" = [
-                {
-                    matches = [
                     {
-                        "node.name" =
-                            "alsa_output.usb-Metric_Halo_ULN-8_47202_8x8-00.pro-output-0";
+                        matches = [
+                            {
+                                "node.name" =
+                                    "~alsa_(input|output)\\.usb-Metric_Halo_ULN-8_47202_8x8-00\\.pro-(input|output)-0";
+                            }
+                        ];
+                        actions.update-props = {
+                            "session.suspend-timeout-seconds" = 0;
+                            "audio.allowed-rates" = [ 44100 48000 88200 96000 ];
+                            "audio.rate" = 44100;
+                            "channelmix.normalize" = false;
+                            "resample.quality" = 10;
+                            "node.pause-on-idle" = false;
+                            "node.lock-quantum" = true;
+
+                            # ALSA stability
+                            # Do not let snd_pcm_link() tie the ULN-8 capture
+                            # and playback PCMs together. Wine VLC's cork/flush
+                            # seek storm makes the graph activate/deactivate
+                            # its stream tens of times per second; if an XRun
+                            # hits the linked group, recover's drop/prepare/start
+                            # return success but capture stays RUNNING with
+                            # hw_ptr=0 and never recovers. Independent PCMs
+                            # each recover normally; they still share the same
+                            # hardware clock and node.group, so full duplex
+                            # stays in sync.
+                            "api.alsa.auto-link" = false;
+                            # PipeWire's ACP marks 1-in/1-out devices as "pro" and
+                            # forces disable-tsched, which skips the automatic
+                            # capture-jitter headroom. With headroom=0 any 10us
+                            # of jitter counts as an xrun while VLC seeks. A small
+                            # headroom (~5.8ms @44.1k) roughly halves seek xruns.
+                            "api.alsa.headroom" = 256;
+                            #"api.alsa.period-size" = 512;
+                            #"api.alsa.headroom" = 8192;
+                        };
                     }
-                    ];
-                    actions.update-props = {
-                        "session.suspend-timeout-seconds" = 0;
-                    };
-                }
                 ];
             };
-        }
-        // (if keepAllOutputsAwake then {
-# Prevent all ALSA output sinks from suspending
-        "52-all-outputs-no-suspend" = {
-            "monitor.alsa.rules" = [
-            {
-                matches = [
-                {
-                    "node.name" = "~alsa_output.*";
-                }
+
+            # Also enforce pause-on-idle=false at node rule level (monitor.alsa.rules
+            # alone was not taking effect for node.pause-on-idle on this setup).
+            "51-uln8-node-no-pause" = {
+                "node.rules" = [
+                    {
+                        matches = [
+                            {
+                                "node.name" = "~alsa_(input|output)\\.usb-Metric_Halo_ULN-8_.*";
+                            }
+                        ];
+                        actions.update-props = {
+                            "node.pause-on-idle" = false;
+                        };
+                    }
                 ];
-                actions.update-props = {
-                    "session.suspend-timeout-seconds" = 0;
-                };
-            }
-            ];
-        };
-    } else {});
+            };
 
-    extraConfig.pipewire."10-audio" = {
-        "default.clock.rate" = 44100;
-        "default.clock.allowed-rates" = [
-            44100 48000 88200 96000 176400 192000
-        ];
-        "default.clock.quantum" = 512;
-        "default.clock.min-quantum" = 64;
-        "default.clock.max-quantum" = 1024;
-    };
+            # Babyface: input and output
+            "52-babyface-no-suspend" = {
+                "monitor.alsa.rules" = [
+                    {
+                        matches = [
+                            {
+                                "node.name" =
+                                    "~alsa_(input|output)\\.usb-RME_Babyface__23512006__343D0E4DB0A72C8-00\\.pro-(input|output)-0";
+                            }
+                        ];
+                        actions.update-props = {
+                            "alsa-resolution-bits" = 32;
+                            "session.suspend-timeout-seconds" = 0;
+                            "audio.allowed-rates" = [ 44100 48000 88200 96000 ];
+                            "audio.rate" = 44100;
+                            "channelmix.normalize" = false;
+                            "resample.quality" = 10;
+                            "node.pause-on-idle" = false;
+                            "node.lock-quantum" = true;
 
-    extraConfig.pipewire."92-low-latency" = {
-        "context.properties" = {
-            "default.clock.rate" = 44100;
-            "default.clock.allowed-rates" = [
-                44100 #48000 88200 96000 176400 192000
-            ];
-            "default.clock.quantum" = 64;
-            "default.clock.min-quantum" = 32;
-            "default.clock.max-quantum" = 512;
+                            # ALSA stability
+                            #"api.alsa.period-size" = 512;
+                            #"api.alsa.headroom" = 8192;
+                        };
+                    }
+                ];
+            };
+        };
+
+        # PipeWire graph configuration
+        extraConfig.pipewire."10-audio" = {
+            "context.properties" = {
+                "default.clock.rate" = 44100;
+                "default.clock.allowed-rates" = [ 44100 ];
+                "default.clock.quantum" = 512;
+                "default.clock.min-quantum" = 512;
+                "default.clock.max-quantum" = 512;
+            };
+        };
+
+        # JACK realtime priority
+        extraConfig.jack."10-realtime" = {
+            "module.rt.args" = {
+                "rt.prio" = 83;
+            };
         };
     };
-    };
+
 
     networking.hostName = "nixos"; # Define your hostname.
-    networking.wireless.enable = true;  # Enables wireless support via wpa_supplicant.
+    #networking.wireless.enable = true;  # Enables wireless support via wpa_supplicant.
     networking.networkmanager.ensureProfiles.profiles."direct-ethernet" = {
         connection = {
             id = "direct-ethernet";
@@ -173,23 +274,28 @@ in
 
         fcitx5 = {
             waylandFrontend = true;
-
             addons = with pkgs; [
-                #fcitx5-mozc
+                fcitx5-mozc
                 fcitx5-gtk
             ];
+            settings.addons.classicui.globalSection = {
+                Theme = "default";
+            };
         };
     };
 
     # Needed for scripts/toggle-colorscheme.sh to work for gtk apps like thunar and mousepad:
-    environment.pathsToLink = [ 
-        "/share/applications"
-        "/share/xdg-desktop-portal" 
-    ];
-    environment.sessionVariables.XDG_DATA_DIRS = [
-      "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
-      "${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}"
-    ];
+    #environment.pathsToLink = [ 
+        #"/share/applications"
+        #"/share/xdg-desktop-portal" 
+    #];
+    #environment.sessionVariables.XDG_DATA_DIRS = [
+      #"${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+      #"${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}"
+    #];
+
+    # This sets pulse audio latency (also vlc in wine) to 551 quant
+    environment.sessionVariables.PULSE_LATENCY_MSEC = "50";
 
     # Define a user account. Don't forget to set a password with ‘passwd’.
     users.users."oliver" = {
@@ -214,10 +320,29 @@ in
 
     nixpkgs.config.allowUnfree = true;
 
+
     environment.systemPackages = with pkgs; [
         vim 
         ethtool
+        dunst
+        libnotify
+        rtkit
     ];
+
+    environment.variables.EDITOR = "vim";
+
+    environment.plasma6.excludePackages = with pkgs; [
+        kdePackages.elisa # Music player
+            kdePackages.kdepim-runtime # Akonadi agents
+            kdePackages.kmahjongg
+            kdePackages.kmines
+            kdePackages.konversation # IRC client
+            #kdePackages.kpat # Solitaire
+            #kdePackages.ksudoku
+            kdePackages.ktorrent
+    ];
+
+    services.dbus.packages = [pkgs.dunst];
 
     systemd.services.disable-ethernet-ee = {
         description = "Disable Ethernet Energy Efficient Ethernet";
@@ -229,6 +354,11 @@ in
             ExecStart = "${pkgs.ethtool}/bin/ethtool --set-eee enp3s0 eee off";
             RemainAfterExit = true;
         };
+    };
+
+    systemd.user.settings.Manager = {
+        DefaultLimitRTPRIO = 95;
+        DefaultLimitMEMLOCK = "infinity";
     };
 
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
@@ -245,15 +375,18 @@ in
         };
 
         #defaultSession = "hyprland-uwsm";
-        #defaultSession = "mango";
-        defaultSession = "none+icewm";
+        defaultSession = "mango";
+        #defaultSession = "rediwm";
+        #defaultSession = "none+jwm";
+        #defaultSession = "none+icewm";
+        #defaultSession = "plasma";
 
         sddm = {
             enable = true;
             wayland.enable = true;
         };
     };
-    #services.desktopManager.gnome.enable = true;
+    services.desktopManager.plasma6.enable = true;
     #services.getty = {
     #    autologinUser = "oliver";
     #    autologinOnce = true;
@@ -263,10 +396,8 @@ in
     #    [[ "$(tty)" == /dev/tty1 ]] && sway
     #'';
 
-    #programs.mango.enable = true;
+    programs.mango.enable = true;
     #programs.dms-shell.enable = true;
-
-
 
     #programs.hyprland = {
     #    enable = true;
@@ -274,6 +405,7 @@ in
     #    xwayland.enable = true;
     #};
 
+    #programs.rediwm.enable = true;
 
     programs.gnome-disks.enable = true;
 
@@ -285,10 +417,10 @@ in
         #xrandr --output HDMI-A-0 --mode 1024x768 --rate 60
         #'';
         ## for 4k:
-        ##dpi = 168;
+        #dpi = 192;
         ## also change rofi dpi in openbox.rc
         #dpi = 86;
-        #deviceSection = '' Option "TearFree" "true" '';
+        deviceSection = '' Option "TearFree" "true" '';
         videoDrivers = [ "amdgpu" ];
         #xkb.layout = "jp";
         #xkb.options = "ctrl:nocaps";
@@ -300,6 +432,8 @@ in
         #};
         #windowManager.openbox.enable = true;
         windowManager.icewm.enable = true;
+        windowManager.jwm.enable = true;
+        windowManager.awesome.enable = true;
     };
 
     services.libinput = {
@@ -313,6 +447,8 @@ in
         };
     };
 
+
+    programs.xfconf.enable = true;
     programs.localsend.enable = true;
     programs.steam.enable = true;
 

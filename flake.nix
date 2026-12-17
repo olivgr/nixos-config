@@ -3,10 +3,15 @@
 
 
 	inputs = {
-		nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+		nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
         nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
         mango = {
             url = "github:mangowm/mango";
+            inputs.nixpkgs.follows = "nixpkgs";
+        };
+
+        reaper = {
+            url = "github:9Prestidigitator/reaper-flake";
             inputs.nixpkgs.follows = "nixpkgs";
         };
         
@@ -16,13 +21,14 @@
         #};
 
 		home-manager = {
-			url = "github:nix-community/home-manager/release-26.05";
+			url = "github:nix-community/home-manager/release-26.11";
 			inputs.nixpkgs.follows = "nixpkgs";
 
 		};
+
 	};
 
-	outputs = { self, nixpkgs, nixpkgs-unstable, mango, home-manager, ... }:
+	outputs = { self, nixpkgs, nixpkgs-unstable, reaper, mango, home-manager, ... }:
 	{
 		nixosConfigurations.nixos =
 			nixpkgs.lib.nixosSystem {
@@ -37,11 +43,20 @@
 					{
 						home-manager.useGlobalPkgs = true;
 						home-manager.useUserPackages = true;
-						home-manager.users.oliver = import ./home.nix;
+						#home-manager.users.oliver = import ./home.nix;
                         home-manager.extraSpecialArgs = {
-                            inherit nixpkgs-unstable;
+                            inherit nixpkgs-unstable reaper;
                         };
-                        #home-manager.backupFileExtension = "backup";
+                        home-manager.users.oliver = {
+                            imports = [
+                                ./home.nix
+                                reaper.homeModules.reaper
+                            ];
+                            _module.args = {
+                                inherit nixpkgs-unstable reaper;
+                            };
+                        };
+                        home-manager.backupFileExtension = "hm-backup";
 					}
 				];
 			};
