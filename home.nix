@@ -28,6 +28,48 @@
       echo "reaper-wait: timed out waiting for the ULN-8 playback ports; starting REAPER anyway" >&2
       exec pw-jack reaper "$@"
     '';
+
+    # Play a short startup chime through the ULN-8 once it appears.
+    # If the ULN-8 is not connected at login, wait up to 30s and exit silently
+    # without falling back to any other output device.
+    startupChimeSound = ./assets/startup-chime.wav;
+    startupChime = pkgs.writeShellApplication {
+      name = "startup-chime";
+      runtimeInputs = with pkgs; [
+        coreutils
+        pulseaudio
+        systemd
+      ];
+      text = ''
+        # Make sure the session audio services are running (no-op if already up).
+        systemctl --user start pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+
+        sink=""
+        for _ in $(seq 1 150); do
+          while read -r _ name _; do
+            case "$name" in
+              alsa_output.usb-Metric_Halo_ULN-8_*)
+                sink="$name"
+                break
+                ;;
+            esac
+          done < <(pactl list short sinks 2>/dev/null || true)
+          if [ -n "$sink" ]; then
+            break
+          fi
+          sleep 0.2
+        done
+
+        if [ -n "$sink" ]; then
+          # Give PipeWire a moment to finish activating the newly appeared node.
+          sleep 0.5
+          paplay --device="$sink" \
+                 --stream-name="startup-chime" \
+                 --volume=46286 \
+                 "${startupChimeSound}"
+        fi
+      '';
+    };
     in
 
 {
@@ -340,6 +382,7 @@
         #xev                         # Inspect X11 keyboard and mouse events
         pipewire.jack               # JACK audio compatibility for PipeWire
         reaperWait                  # launch REAPER after ULN-8 ports exist
+        startupChime                # play a startup chime through the ULN-8 if connected
         redshift
         ripgrep                     # Fast recursive text search
         #geany                       # Lightweight graphical text editor
